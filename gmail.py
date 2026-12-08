@@ -62,6 +62,40 @@ try:
 except ImportError:
     custom = None
 
+# De-dup Telegram notifications: remember message ids already sent, so a mail
+# re-marked UNREAD within the day is not notified again. Pruned to ~1 day to
+# match the `is:unread newer_than:1d` query window, so the file stays small.
+import time
+
+NOTIFIED_FILE = 'notified.txt'
+
+
+def _load_notified():
+    seen = {}
+    if os.path.exists(NOTIFIED_FILE):
+        with open(NOTIFIED_FILE, encoding='utf-8') as f:
+            for line in f:
+                parts = line.strip().split('\t')
+                if len(parts) == 2 and parts[1].isdigit():
+                    seen[parts[0]] = int(parts[1])
+    return seen
+
+
+notified = _load_notified()
+
+
+def _mark_notified(msg_id, internal_date_ms):
+    """Record an id as notified (keyed by Gmail internalDate), prune entries
+    older than a day, and rewrite the file."""
+    notified[msg_id] = internal_date_ms
+    cutoff = int(time.time() * 1000) - 24 * 60 * 60 * 1000
+    for k in [k for k, v in notified.items() if v < cutoff]:
+        del notified[k]
+    with open(NOTIFIED_FILE, 'w', encoding='utf-8') as f:
+        for k, v in notified.items():
+            f.write(f'{k}\t{v}\n')
+
+
 TELEGRAM_TOKEN = os.getenv('TELEGRAM_TOKEN')
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
 TELEGRAM_GROUP_CHAT_ID = os.getenv('TELEGRAM_GROUP_CHAT_ID')
@@ -81,10 +115,15 @@ def make_bot():
         return Bot(token=TELEGRAM_TOKEN, request=HTTPXRequest(proxy=TELEGRAM_PROXY))
     return Bot(token=TELEGRAM_TOKEN)
 
-async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID):
+async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID, to_address=None):
     bot = make_bot()
     # encode <> to html entities
-    text = f'📧 {from_address}\n{subject}\n\n{body}'
+    header = f'📧 {from_address}'
+    # Show the recipient when the mail was sent to an alias rather than
+    # straight to the bot's own mailbox.
+    if to_address and 'smartmanoj42857@gmail.com' not in to_address:
+        header += f'\n➡️ {to_address}'
+    text = f'{header}\n{subject}\n\n{body}'
     original_text = text[:4096]
     escaped_text = re.sub(r'[_*[\]()~>#\+\-=|{}.!]', lambda x: '\\' + x.group(), text)[:4096]
     try:
@@ -169,6 +208,7 @@ def get_mail():
         # check from is noreply@github.com
         subject = parse_header(msg["payload"]["headers"], "Subject")
         from_address = parse_header(msg["payload"]["headers"], "From")
+        to_address = parse_header(msg["payload"]["headers"], "To")
         body = parse_msg(msg)
         from bs4 import BeautifulSoup
         forward_mail = any(s in subject for s in subject_to_forward)
@@ -213,7 +253,11 @@ You are receiving this because you were mentioned.
             with open('ignore.txt', 'r') as f:
                 ignore_text = f.read()
             if not forward_mail and not ignore_text in body and not any(i in from_address for i in mails_to_ignore) and not any(i.lower() in subject.lower() for i in subject_to_ignore) and not any(i in from_address for i in domains_to_ignore):
-                asyncio.run(send_telegram_message(from_address, subject, body))
+                if message["id"] in notified:
+                    print('skip: already notified', message["id"])
+                else:
+                    asyncio.run(send_telegram_message(from_address, subject, body, to_address=to_address))
+                    _mark_notified(message["id"], int(msg.get('internalDate', '0')))
             # print(a)
             service.users().messages().modify(
             userId="me", id=message["id"], body={"removeLabelIds": ["UNREAD"]}
