@@ -168,21 +168,46 @@ def parse_header(header, name):
 
 
 # last_processed_mail_id = '184423289dcbea8d'
+def _decode_part(body):
+    data = body.get("data")
+    if not data:
+        return None
+    return base64.urlsafe_b64decode(data.encode("ASCII")).decode("utf-8", "replace")
+
+
+def _find_text(part):
+    """Walk the MIME tree and return (first text/plain, first text/html).
+
+    multipart/alternative holds the same message in several formats, so we
+    pick ONE downstream instead of concatenating them (which duplicated the
+    body)."""
+    plain = html = None
+    mime = part.get("mimeType", "")
+    if mime == "text/plain":
+        plain = _decode_part(part.get("body", {}))
+    elif mime == "text/html":
+        html = _decode_part(part.get("body", {}))
+    for child in part.get("parts", []) or []:
+        cp, ch = _find_text(child)
+        if plain is None:
+            plain = cp
+        if html is None:
+            html = ch
+    return plain, html
+
+
 def parse_msg(msg):
-    if msg.get("payload").get("body").get("data"):
-        return base64.urlsafe_b64decode(
-            msg.get("payload").get("body").get("data").encode("ASCII")
-        ).decode("utf-8")
-    elif msg.get("payload").get("parts") and 1:
-        out_msg = []
-        for part in msg.get("payload").get("parts"):
-            if part.get("body").get("data"):
-                out_msg.append(base64.urlsafe_b64decode(
-                    part.get("body").get("data").encode("ASCII")
-                ).decode("utf-8"))
-        return '\n'.join(out_msg).split('Message ID:')[0]
-    else:
-        return msg.get("snippet")
+    payload = msg.get("payload", {})
+    # Single-part message: the whole body is on the payload itself.
+    whole = _decode_part(payload.get("body", {}))
+    if whole is not None:
+        return whole.split('Message ID:')[0]
+    # Multipart: prefer text/plain, fall back to text/html. Never both.
+    plain, html = _find_text(payload)
+    text = plain or html
+    if text:
+        return text.split('Message ID:')[0]
+    return msg.get("snippet")
 
 if 0:
     mid = '1940abe95af7f332'
