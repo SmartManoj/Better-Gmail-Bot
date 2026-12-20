@@ -14,7 +14,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 import requests
 from pymsgbox import alert
-from telegram import Bot
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.request import HTTPXRequest
 from dotenv import load_dotenv
 import os
@@ -115,7 +115,7 @@ def make_bot():
         return Bot(token=TELEGRAM_TOKEN, request=HTTPXRequest(proxy=TELEGRAM_PROXY))
     return Bot(token=TELEGRAM_TOKEN)
 
-async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID, to_address=None):
+async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID, to_address=None, read_more_url=None):
     bot = make_bot()
     # encode <> to html entities
     header = f'📧 {from_address}'
@@ -126,14 +126,18 @@ async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CH
     text = f'{header}\n{subject}\n\n{body}'
     original_text = text[:4096]
     escaped_text = re.sub(r'[_*[\]()~>#\+\-=|{}.!]', lambda x: '\\' + x.group(), text)[:4096]
+    # "Read more" opens the full email in Gmail when the body was truncated.
+    reply_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton('📧 Read more', url=read_more_url)]]
+    ) if read_more_url else None
     try:
         et = escaped_text.lower()
         if 'otp' in et and not 'jana' in et:
-            await bot.send_message(chat_id=TELEGRAM_OTP_GROUP_CHAT_ID, text=escaped_text)
-        await bot.send_message(chat_id=chat_id, text=escaped_text, parse_mode='markdownv2')
+            await bot.send_message(chat_id=TELEGRAM_OTP_GROUP_CHAT_ID, text=escaped_text, reply_markup=reply_markup)
+        await bot.send_message(chat_id=chat_id, text=escaped_text, parse_mode='markdownv2', reply_markup=reply_markup)
     except Exception as e:
         print(e)
-        await bot.send_message(chat_id=chat_id, text=original_text)
+        await bot.send_message(chat_id=chat_id, text=original_text, reply_markup=reply_markup)
 
 # asyncio.run(send_telegram_message('test', 'test', 'test'))
 # send_message('test', 'test', 'test');exit()
@@ -263,6 +267,7 @@ def get_mail():
             # remove extra newlines
             body = re.sub(r'\n+', '\n', body)
             print(body)
+            was_truncated = len(body) > 500
             if 'notifications@github.com' in from_address:
                 # text = 'view it on GitHub'
                 regex = r'''
@@ -275,13 +280,27 @@ You are receiving this because you were mentioned.
                     body =  body[:500] + '\n Link:' + link.group(1)
             else:
                 body = body[:500]
+            # When the body was cut, add a "Read more" button that opens the
+            # full email in Gmail (rfc822msgid search, pinned to the bot's
+            # mailbox via authuser so it resolves regardless of account index).
+            read_more_url = None
+            if was_truncated:
+                import urllib.parse
+                msgid = next((h['value'] for h in msg['payload']['headers']
+                              if h['name'].lower() == 'message-id'), None)
+                if msgid:
+                    query = 'rfc822msgid:' + msgid.strip().strip('<>')
+                    read_more_url = (
+                        'https://mail.google.com/mail/?authuser='
+                        + urllib.parse.quote('smartmanoj42857@gmail.com', safe='')
+                        + '#search/' + urllib.parse.quote(query, safe=''))
             with open('ignore.txt', 'r') as f:
                 ignore_text = f.read()
             if not forward_mail and not ignore_text in body and not any(i in from_address for i in mails_to_ignore) and not any(i.lower() in subject.lower() for i in subject_to_ignore) and not any(i in from_address for i in domains_to_ignore):
                 if message["id"] in notified:
                     print('skip: already notified', message["id"])
                 else:
-                    asyncio.run(send_telegram_message(from_address, subject, body, to_address=to_address))
+                    asyncio.run(send_telegram_message(from_address, subject, body, to_address=to_address, read_more_url=read_more_url))
                     _mark_notified(message["id"], int(msg.get('internalDate', '0')))
             # print(a)
             service.users().messages().modify(
