@@ -115,29 +115,45 @@ def make_bot():
         return Bot(token=TELEGRAM_TOKEN, request=HTTPXRequest(proxy=TELEGRAM_PROXY))
     return Bot(token=TELEGRAM_TOKEN)
 
-async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID, to_address=None, read_more_url=None):
+def _esc(s):
+    return re.sub(r'[_*[\]()~>#\+\-=|{}.!]', lambda x: '\\' + x.group(), s)
+
+
+async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID, to_address=None, button=None, gmail_url=None):
     bot = make_bot()
-    # encode <> to html entities
     header = f'📧 {from_address}'
     # Show the recipient when the mail was sent to an alias rather than
     # straight to the bot's own mailbox.
     if to_address and 'smartmanoj42857@gmail.com' not in to_address:
         header += f'\n➡️ {to_address}'
-    text = f'{header}\n{subject}\n\n{body}'
-    original_text = text[:4096]
-    escaped_text = re.sub(r'[_*[\]()~>#\+\-=|{}.!]', lambda x: '\\' + x.group(), text)[:4096]
-    # "Read more" opens the full email in Gmail when the body was truncated.
-    reply_markup = InlineKeyboardMarkup(
-        [[InlineKeyboardButton('📧 Read more', url=read_more_url)]]
-    ) if read_more_url else None
+    head = _esc(f'{header}\n{subject}')
+    # Put the full body in an expandable blockquote: collapsed by default with
+    # Telegram's native show more / show less toggle (no bot callback needed).
+    # Trim only if the whole message would exceed Telegram's 4096-char limit.
+    body_esc = _esc(body)
+    truncated = False
+    while True:
+        quoted = '\n'.join('>' + ln for ln in body_esc.split('\n'))
+        escaped_text = f'{head}\n**{quoted}||'
+        if len(escaped_text) <= 4096 or not body_esc:
+            break
+        truncated = True
+        body_esc = body_esc[:len(body_esc) - (len(escaped_text) - 4096) - 1].rstrip('\\')
+    # A button opens something external: Kaggle discussion if given, else a
+    # Gmail "Read more" when the body overflowed and was trimmed.
+    if not button and truncated and gmail_url:
+        button = ('📧 Read more', gmail_url)
+    reply_markup = (InlineKeyboardMarkup([[InlineKeyboardButton(button[0], url=button[1])]])
+                    if button else None)
     try:
         et = escaped_text.lower()
         if 'otp' in et and not 'jana' in et:
-            await bot.send_message(chat_id=TELEGRAM_OTP_GROUP_CHAT_ID, text=escaped_text, reply_markup=reply_markup)
-        await bot.send_message(chat_id=chat_id, text=escaped_text, parse_mode='markdownv2', reply_markup=reply_markup)
+            await bot.send_message(chat_id=TELEGRAM_OTP_GROUP_CHAT_ID, text=escaped_text, parse_mode='MarkdownV2', reply_markup=reply_markup)
+        await bot.send_message(chat_id=chat_id, text=escaped_text, parse_mode='MarkdownV2', reply_markup=reply_markup)
     except Exception as e:
         print(e)
-        await bot.send_message(chat_id=chat_id, text=original_text, reply_markup=reply_markup)
+        plain = f'{header}\n{subject}\n\n{body}'[:4096]
+        await bot.send_message(chat_id=chat_id, text=plain, reply_markup=reply_markup)
 
 # asyncio.run(send_telegram_message('test', 'test', 'test'))
 # send_message('test', 'test', 'test');exit()
@@ -267,7 +283,7 @@ def get_mail():
             # remove extra newlines
             body = re.sub(r'\n+', '\n', body)
             print(body)
-            was_truncated = len(body) > 500
+            import urllib.parse
             if 'notifications@github.com' in from_address:
                 # text = 'view it on GitHub'
                 regex = r'''
@@ -278,41 +294,48 @@ You are receiving this because you were mentioned.
                 link = re.search(regex, body)
                 if link:
                     body =  body[:500] + '\n Link:' + link.group(1)
-            else:
-                body = body[:500]
-            # When the body was cut, add a "Read more" button that opens the
-            # full email in Gmail (rfc822msgid search, pinned to the bot's
-            # mailbox via authuser so it resolves regardless of account index).
-            read_more_url = None
-            if was_truncated:
-                import urllib.parse
-                msgid = next((h['value'] for h in msg['payload']['headers']
-                              if h['name'].lower() == 'message-id'), None)
-                if msgid:
-                    query = 'rfc822msgid:' + msgid.strip().strip('<>')
-                    read_more_url = (
-                        'https://mail.google.com/mail/?authuser='
-                        + urllib.parse.quote('smartmanoj42857@gmail.com', safe='')
-                        + '#search/' + urllib.parse.quote(query, safe=''))
+            # "Read more" opens the full email in Gmail if the body overflows
+            # Telegram's limit (rfc822msgid search, pinned to the bot's mailbox
+            # via authuser so it resolves regardless of account index).
+            gmail_url = None
+            msgid = next((h['value'] for h in msg['payload']['headers']
+                          if h['name'].lower() == 'message-id'), None)
+            if msgid:
+                query = 'rfc822msgid:' + msgid.strip().strip('<>')
+                gmail_url = (
+                    'https://mail.google.com/mail/?authuser='
+                    + urllib.parse.quote('smartmanoj42857@gmail.com', safe='')
+                    + '#search/' + urllib.parse.quote(query, safe=''))
+            # For Kaggle, the button opens the discussion page instead (the URL
+            # is in the HTML part as a notification targetUrl).
+            button = None
+            if 'kaggle-noreply@google.com' in from_address:
+                _, html = _find_text(msg['payload'])
+                for t in re.findall(r'targetUrl=([^&"\'<>]+)', html or ''):
+                    dec = urllib.parse.unquote(t)
+                    if '/discussion/' in dec:
+                        button = ('🔗 Open discussion', 'https://www.kaggle.com' + dec)
+                        break
             with open('ignore.txt', 'r') as f:
                 ignore_text = f.read()
             if not forward_mail and not ignore_text in body and not any(i in from_address for i in mails_to_ignore) and not any(i.lower() in subject.lower() for i in subject_to_ignore) and not any(i in from_address for i in domains_to_ignore):
                 if message["id"] in notified:
                     print('skip: already notified', message["id"])
                 else:
-                    asyncio.run(send_telegram_message(from_address, subject, body, to_address=to_address, read_more_url=read_more_url))
+                    asyncio.run(send_telegram_message(from_address, subject, body, to_address=to_address, button=button, gmail_url=gmail_url))
                     _mark_notified(message["id"], int(msg.get('internalDate', '0')))
             # print(a)
             service.users().messages().modify(
             userId="me", id=message["id"], body={"removeLabelIds": ["UNREAD"]}
         ).execute()
 
-while True:
-    try:
-        get_mail()
-        print('Sleeping for 60 seconds')
-        sleep(60)
-    except Exception as e:
-        print(e)
-        traceback.print_exc()
-        alert('Error', str(e))
+if __name__ == '__main__':
+    while True:
+        try:
+            get_mail()
+            print('Sleeping for 60 seconds')
+            sleep(60)
+        except Exception as e:
+            print(e)
+            traceback.print_exc()
+            alert('Error', str(e))
