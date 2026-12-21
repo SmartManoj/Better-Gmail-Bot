@@ -151,7 +151,7 @@ async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CH
                     if actions else None)
     try:
         et = escaped_text.lower()
-        if 'otp' in et and not 'jana' in et:
+        if re.search(r'\botp\b', et) and not 'jana' in et:
             await bot.send_message(chat_id=TELEGRAM_OTP_GROUP_CHAT_ID, text=escaped_text, parse_mode='MarkdownV2', reply_markup=reply_markup)
         await bot.send_message(chat_id=chat_id, text=escaped_text, parse_mode='MarkdownV2', reply_markup=reply_markup)
     except Exception as e:
