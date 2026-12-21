@@ -312,21 +312,24 @@ You are receiving this because you were mentioned.
                     + '#search/' + urllib.parse.quote(query, safe=''))
             # Action buttons shown under the notification.
             buttons = []
+            is_kaggle = 'kaggle-noreply@google.com' in from_address
             # For Kaggle, a button opens the discussion page (the URL is in the
             # HTML part as a notification targetUrl).
-            if 'kaggle-noreply@google.com' in from_address:
+            if is_kaggle:
                 _, html = _find_text(msg['payload'])
                 for t in re.findall(r'targetUrl=([^&"\'<>]+)', html or ''):
                     dec = urllib.parse.unquote(t)
                     if '/discussion/' in dec:
                         buttons.append(('🔗 Open discussion', 'https://www.kaggle.com' + dec))
                         break
-            # Unsubscribe button from the List-Unsubscribe header (https link).
-            list_unsub = next((h['value'] for h in msg['payload']['headers']
-                               if h['name'].lower() == 'list-unsubscribe'), '')
-            unsub = re.search(r'<(https?://[^>]+)>', list_unsub or '')
-            if unsub:
-                buttons.append(('🚫 Unsubscribe', unsub.group(1)))
+            # Unsubscribe button from the List-Unsubscribe header (https link),
+            # except for Kaggle (keep that subscription).
+            if not is_kaggle:
+                list_unsub = next((h['value'] for h in msg['payload']['headers']
+                                   if h['name'].lower() == 'list-unsubscribe'), '')
+                unsub = re.search(r'<(https?://[^>]+)>', list_unsub or '')
+                if unsub:
+                    buttons.append(('🚫 Unsubscribe', unsub.group(1)))
             with open('ignore.txt', 'r') as f:
                 ignore_text = f.read()
             if not forward_mail and not ignore_text in body and not any(i in from_address for i in mails_to_ignore) and not any(i.lower() in subject.lower() for i in subject_to_ignore) and not any(i in from_address for i in domains_to_ignore):
