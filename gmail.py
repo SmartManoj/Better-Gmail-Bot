@@ -119,7 +119,7 @@ def _esc(s):
     return re.sub(r'[_*[\]()~>#\+\-=|{}.!]', lambda x: '\\' + x.group(), s)
 
 
-async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID, to_address=None, button=None, gmail_url=None):
+async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID, to_address=None, buttons=None, gmail_url=None):
     bot = make_bot()
     header = f'📧 {from_address}'
     # Show the recipient when the mail was sent to an alias rather than
@@ -142,12 +142,13 @@ async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CH
                 break
             truncated = True
             body_esc = body_esc[:len(body_esc) - (len(escaped_text) - 4096) - 1].rstrip('\\')
-    # A button opens something external: Kaggle discussion if given, else a
-    # Gmail "Read more" when the body overflowed and was trimmed.
-    if not button and truncated and gmail_url:
-        button = ('📧 Read more', gmail_url)
-    reply_markup = (InlineKeyboardMarkup([[InlineKeyboardButton(button[0], url=button[1])]])
-                    if button else None)
+    # Action buttons (one per row): caller-supplied ones (Open discussion,
+    # Unsubscribe, ...) plus a Gmail "Read more" when the body was trimmed.
+    actions = list(buttons or [])
+    if truncated and gmail_url:
+        actions.append(('📧 Read more', gmail_url))
+    reply_markup = (InlineKeyboardMarkup([[InlineKeyboardButton(label, url=url)] for label, url in actions])
+                    if actions else None)
     try:
         et = escaped_text.lower()
         if 'otp' in et and not 'jana' in et:
@@ -309,23 +310,30 @@ You are receiving this because you were mentioned.
                     'https://mail.google.com/mail/?authuser='
                     + urllib.parse.quote('smartmanoj42857@gmail.com', safe='')
                     + '#search/' + urllib.parse.quote(query, safe=''))
-            # For Kaggle, the button opens the discussion page instead (the URL
-            # is in the HTML part as a notification targetUrl).
-            button = None
+            # Action buttons shown under the notification.
+            buttons = []
+            # For Kaggle, a button opens the discussion page (the URL is in the
+            # HTML part as a notification targetUrl).
             if 'kaggle-noreply@google.com' in from_address:
                 _, html = _find_text(msg['payload'])
                 for t in re.findall(r'targetUrl=([^&"\'<>]+)', html or ''):
                     dec = urllib.parse.unquote(t)
                     if '/discussion/' in dec:
-                        button = ('🔗 Open discussion', 'https://www.kaggle.com' + dec)
+                        buttons.append(('🔗 Open discussion', 'https://www.kaggle.com' + dec))
                         break
+            # Unsubscribe button from the List-Unsubscribe header (https link).
+            list_unsub = next((h['value'] for h in msg['payload']['headers']
+                               if h['name'].lower() == 'list-unsubscribe'), '')
+            unsub = re.search(r'<(https?://[^>]+)>', list_unsub or '')
+            if unsub:
+                buttons.append(('🚫 Unsubscribe', unsub.group(1)))
             with open('ignore.txt', 'r') as f:
                 ignore_text = f.read()
             if not forward_mail and not ignore_text in body and not any(i in from_address for i in mails_to_ignore) and not any(i.lower() in subject.lower() for i in subject_to_ignore) and not any(i in from_address for i in domains_to_ignore):
                 if message["id"] in notified:
                     print('skip: already notified', message["id"])
                 else:
-                    asyncio.run(send_telegram_message(from_address, subject, body, to_address=to_address, button=button, gmail_url=gmail_url))
+                    asyncio.run(send_telegram_message(from_address, subject, body, to_address=to_address, buttons=buttons, gmail_url=gmail_url))
                     _mark_notified(message["id"], int(msg.get('internalDate', '0')))
             # print(a)
             service.users().messages().modify(
