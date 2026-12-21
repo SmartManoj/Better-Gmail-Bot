@@ -129,11 +129,12 @@ async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CH
     head = _esc(f'{header}\n{subject}')
     body_esc = _esc(body)
     truncated = False
-    # Only a long body gets Telegram's expandable blockquote (collapsed with a
-    # native show more / show less). A short mail has nothing to collapse, so it
-    # renders as plain text instead of a needless quote block. Trim only if the
-    # whole message would exceed Telegram's 4096-char limit.
-    if len(body) > 300:
+    # Show the whole mail as plain text up to Telegram's 4096-char limit. Only
+    # when it overflows that limit do we collapse the body into an expandable
+    # blockquote (native show more / show less), trim it to fit, and let the
+    # Read more button cover the overflow.
+    escaped_text = f'{head}\n\n{body_esc}'
+    if len(escaped_text) > 4096:
         while True:
             quoted = '\n'.join('>' + ln for ln in body_esc.split('\n'))
             escaped_text = f'{head}\n**{quoted}||'
@@ -141,8 +142,6 @@ async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CH
                 break
             truncated = True
             body_esc = body_esc[:len(body_esc) - (len(escaped_text) - 4096) - 1].rstrip('\\')
-    else:
-        escaped_text = f'{head}\n\n{body_esc}'
     # A button opens something external: Kaggle discussion if given, else a
     # Gmail "Read more" when the body overflowed and was trimmed.
     if not button and truncated and gmail_url:
