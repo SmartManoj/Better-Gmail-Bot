@@ -332,7 +332,7 @@ You are receiving this because you were mentioned.
                     buttons.append(('🚫 Unsubscribe', unsub.group(1)))
             with open('ignore.txt', 'r') as f:
                 ignore_text = f.read()
-            if not forward_mail and not ignore_text in body and not any(i in from_address for i in mails_to_ignore) and not any(i.lower() in subject.lower() for i in subject_to_ignore) and not any(i in from_address for i in domains_to_ignore):
+            if not forward_mail and not ignore_text in body and not any(i in from_address for i in mails_to_ignore) and not any(i.lower() in subject.lower() for i in subject_to_ignore) and not any(snd in from_address and sub.lower() in subject.lower() for snd, sub in mails_to_ignore_with_subject) and not any(i in from_address for i in domains_to_ignore):
                 if message["id"] in notified:
                     print('skip: already notified', message["id"])
                 else:
