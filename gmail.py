@@ -153,7 +153,7 @@ def _clean_body(body):
     text = '\n'.join(lines)
     text = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', text)                  # images
     text = re.sub(r'\[([^\]]+)\]\(\s*https?://[^)]+\)', r'\1', text)  # [text](url) -> text
-    text = re.sub(r'\\([^\w\s])', r'\1', text)                        # undo md escaping
+    text = re.sub(r'\\([^\w\s]|_)', r'\1', text)                      # undo md escaping (incl. \_)
     # Cut the trailing promo/legal footer (app & social links, disclaimer,
     # unsubscribe) from the earliest footer marker, keeping the sign-off.
     low = text.lower()
