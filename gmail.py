@@ -119,12 +119,40 @@ def _esc(s):
     return re.sub(r'[_*[\]()~>#\+\-=|{}.!]', lambda x: '\\' + x.group(), s)
 
 
+def _clean_body(body):
+    """Flatten the noise markdownify leaves from HTML-table layout mails.
+
+    Marketing/alert mails are built as nested HTML tables, so markdownify
+    renders them as pipe/dash markdown tables full of empty cells and giant
+    tracking URLs. Split the cells back into plain lines, drop the table
+    scaffolding, images (tracking pixels/logos) and link URLs (keep the link
+    text), undo markdownify's backslash escaping and collapse blank lines.
+    """
+    lines = []
+    for raw in body.split('\n'):
+        cells = raw.split('|') if '|' in raw else [raw]
+        for cell in cells:
+            c = cell.strip()
+            if not c or re.fullmatch(r':?-{2,}:?', c):   # empty cell / table rule
+                continue
+            if c.lower() == 'untitled document':         # markdownify <title> junk
+                continue
+            lines.append(c)
+    text = '\n'.join(lines)
+    text = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', text)                  # images
+    text = re.sub(r'\[([^\]]+)\]\(\s*https?://[^)]+\)', r'\1', text)  # [text](url) -> text
+    text = re.sub(r'\\([^\w\s])', r'\1', text)                        # undo md escaping
+    text = re.sub(r'[ \t]+\n', '\n', text)
+    text = re.sub(r'\n{2,}', '\n', text).strip()
+    return text
+
+
 async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID, to_address=None, buttons=None, gmail_url=None):
     bot = make_bot()
     header = f'📧 {from_address}'
     # Show the recipient when the mail was sent to an alias rather than
     # straight to the bot's own mailbox.
-    if to_address and 'smartmanoj42857@gmail.com' not in to_address:
+    if to_address and 'smartmanoj42857@gmail.com' not in to_address.lower():
         header += f'\n➡️ {to_address}'
     head = _esc(f'{header}\n{subject}')
     body_esc = _esc(body)
@@ -284,8 +312,8 @@ def get_mail():
         else:
             print(f'{from_address = }\n{subject = }\n{body = }')
             print('==')
-            # remove extra newlines
-            body = re.sub(r'\n+', '\n', body)
+            # Flatten HTML-table layout noise and collapse blank lines.
+            body = _clean_body(body)
             print(body)
             import urllib.parse
             if 'notifications@github.com' in from_address:
