@@ -119,6 +119,17 @@ def _esc(s):
     return re.sub(r'[_*[\]()~>#\+\-=|{}.!]', lambda x: '\\' + x.group(), s)
 
 
+# Markers that start a promo/legal e-mail footer; _clean_body cuts from the
+# earliest one so the notification ends at the sign-off, not the boilerplate.
+_FOOTER_MARKERS = (
+    'get our app', 'download our app', 'download the app',
+    'this emailer is addressed', 'this email was sent to',
+    'disclaimer:', 'to unsubscribe', 'registered trademark',
+    'registered logo/trademark', 'please do not reply',
+    'computer generated', 'system generated',
+)
+
+
 def _clean_body(body):
     """Flatten the noise markdownify leaves from HTML-table layout mails.
 
@@ -142,6 +153,18 @@ def _clean_body(body):
     text = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', text)                  # images
     text = re.sub(r'\[([^\]]+)\]\(\s*https?://[^)]+\)', r'\1', text)  # [text](url) -> text
     text = re.sub(r'\\([^\w\s])', r'\1', text)                        # undo md escaping
+    # Cut the trailing promo/legal footer (app & social links, disclaimer,
+    # unsubscribe) from the earliest footer marker, keeping the sign-off.
+    low = text.lower()
+    cut = len(text)
+    for mk in _FOOTER_MARKERS:
+        i = low.find(mk)
+        if i > 40:
+            nl = text.rfind('\n', 0, i)
+            start = nl + 1 if nl != -1 else i
+            if start < cut:
+                cut = start
+    text = text[:cut]
     text = re.sub(r'[ \t]+\n', '\n', text)
     text = re.sub(r'\n{2,}', '\n', text).strip()
     return text
@@ -179,7 +202,7 @@ async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CH
                     if actions else None)
     try:
         et = escaped_text.lower()
-        if re.search(r'\botp\b', et) and not 'jana' in et:
+        if re.search(r'(?s)\botp\b.{0,20}\b\d{4,8}\b|\b\d{4,8}\b.{0,20}\botp\b', et) and not 'jana' in et:
             await bot.send_message(chat_id=TELEGRAM_OTP_GROUP_CHAT_ID, text=escaped_text, parse_mode='MarkdownV2', reply_markup=reply_markup)
         await bot.send_message(chat_id=chat_id, text=escaped_text, parse_mode='MarkdownV2', reply_markup=reply_markup)
     except Exception as e:
