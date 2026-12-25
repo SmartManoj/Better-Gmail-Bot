@@ -127,6 +127,7 @@ _FOOTER_MARKERS = (
     'disclaimer:', 'to unsubscribe', 'registered trademark',
     'registered logo/trademark', 'please do not reply',
     'computer generated', 'system generated',
+    'all rights reserved', 'copyright ©',
 )
 
 
