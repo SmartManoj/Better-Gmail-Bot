@@ -119,6 +119,39 @@ def _esc(s):
     return re.sub(r'[_*[\]()~>#\+\-=|{}.!]', lambda x: '\\' + x.group(), s)
 
 
+# A markdown inline link [text](http...url) left in the display body.
+_LINK = re.compile(r'\[([^\]]*)\]\((https?://[^)\s]+)\)')
+
+
+def _esc_links(s):
+    """Escape body text for MarkdownV2 while keeping [text](url) clickable.
+
+    _esc would backslash-escape a URL's . - = _ etc., which defeats Telegram's
+    link rendering. So escape only the text between links; inside a real
+    inline link keep the URL raw (only \\ and ) need escaping there) and escape
+    the visible text."""
+    out = []
+    pos = 0
+    for m in _LINK.finditer(s):
+        out.append(_esc(s[pos:m.start()]))
+        text = _esc(m.group(1))
+        url = m.group(2).replace('\\', '\\\\').replace(')', '\\)')
+        out.append(f'[{text}]({url})')
+        pos = m.end()
+    out.append(_esc(s[pos:]))
+    return ''.join(out)
+
+
+def _strip_imgs(html):
+    """Drop <img> before markdownify so logo/banner anchors (image-only links)
+    collapse to empty-text links and fall away, leaving real text links."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html, 'html.parser')
+    for t in soup.find_all('img'):
+        t.decompose()
+    return str(soup)
+
+
 # Markers that start a promo/legal e-mail footer; _clean_body cuts from the
 # earliest one so the notification ends at the sign-off, not the boilerplate.
 _FOOTER_MARKERS = (
@@ -131,7 +164,7 @@ _FOOTER_MARKERS = (
 )
 
 
-def _clean_body(body):
+def _clean_body(body, keep_links=False):
     """Flatten the noise markdownify leaves from HTML-table layout mails.
 
     Marketing/alert mails are built as nested HTML tables, so markdownify
@@ -152,7 +185,10 @@ def _clean_body(body):
             lines.append(c)
     text = '\n'.join(lines)
     text = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', text)                  # images
-    text = re.sub(r'\[([^\]]+)\]\(\s*https?://[^)]+\)', r'\1', text)  # [text](url) -> text
+    if keep_links:
+        text = re.sub(r'\[\s*\]\(\s*[^)]*\)', '', text)              # drop empty-text (logo) links
+    else:
+        text = re.sub(r'\[([^\]]+)\]\(\s*https?://[^)]+\)', r'\1', text)  # [text](url) -> text
     text = re.sub(r'\\([^\w\s]|_)', r'\1', text)                      # undo md escaping (incl. \_)
     # Cut the trailing promo/legal footer (app & social links, disclaimer,
     # unsubscribe) from the earliest footer marker, keeping the sign-off.
@@ -179,7 +215,7 @@ async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CH
     if to_address and 'smartmanoj42857@gmail.com' not in to_address.lower():
         header += f'\n➡️ {to_address}'
     head = _esc(f'{header}\n{subject}')
-    body_esc = _esc(body)
+    body_esc = _esc_links(body)
     truncated = False
     # Show the whole mail as plain text up to Telegram's 4096-char limit. Only
     # when it overflows that limit do we collapse the body into an expandable
@@ -194,6 +230,9 @@ async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CH
                 break
             truncated = True
             body_esc = body_esc[:len(body_esc) - (len(escaped_text) - 4096) - 1].rstrip('\\')
+            # Don't leave a half-cut inline link; it breaks MarkdownV2 parsing.
+            body_esc = re.sub(r'\[[^\]]*\]\([^)]*$', '', body_esc)
+            body_esc = re.sub(r'\[[^\]]*$', '', body_esc)
     # Action buttons (one per row): caller-supplied ones (Open discussion,
     # Unsubscribe, ...) plus a Gmail "Read more" when the body was trimmed.
     actions = list(buttons or [])
@@ -388,7 +427,16 @@ You are receiving this because you were mentioned.
                 if message["id"] in notified:
                     print('skip: already notified', message["id"])
                 else:
-                    asyncio.run(send_telegram_message(from_address, subject, body, to_address=to_address, buttons=buttons, gmail_url=gmail_url))
+                    # Display body: prefer the HTML part so real links stay
+                    # clickable (logos/banners are images -> stripped). GitHub
+                    # keeps the plain-text handling above. The logic above
+                    # (custom/delete/ignore) still runs on the plain `body`.
+                    if 'notifications@github.com' in from_address:
+                        disp = body
+                    else:
+                        _, _html_disp = _find_text(msg['payload'])
+                        disp = _clean_body(md(_strip_imgs(_html_disp)), keep_links=True) if _html_disp else body
+                    asyncio.run(send_telegram_message(from_address, subject, disp, to_address=to_address, buttons=buttons, gmail_url=gmail_url))
                     _mark_notified(message["id"], int(msg.get('internalDate', '0')))
             # print(a)
             service.users().messages().modify(
