@@ -187,6 +187,7 @@ def _clean_body(body, keep_links=False):
     text = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', text)                  # images
     if keep_links:
         text = re.sub(r'\[\s*\]\(\s*[^)]*\)', '', text)              # drop empty-text (logo) links
+        text = re.sub(r'\[([^\]]+)\]\(\s*(?!https?://)[^)]*\)', r'\1', text)  # non-http (mailto/tel/#) -> text
     else:
         text = re.sub(r'\[([^\]]+)\]\(\s*https?://[^)]+\)', r'\1', text)  # [text](url) -> text
     text = re.sub(r'\\([^\w\s]|_)', r'\1', text)                      # undo md escaping (incl. \_)
