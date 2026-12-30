@@ -1,4 +1,5 @@
-from markdownify import markdownify as md
+from bs4 import BeautifulSoup
+from markdownify import MarkdownConverter, markdownify as md
 # os.chdir('/run/media/smart/M/Smart-P2P')
 import base64
 import os.path
@@ -7,6 +8,7 @@ import re
 from time import sleep
 import traceback
 import asyncio
+import urllib.parse
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -14,7 +16,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 import requests
 from pymsgbox import alert
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from telegram.request import HTTPXRequest
 from dotenv import load_dotenv
 import os
@@ -115,41 +117,98 @@ def make_bot():
         return Bot(token=TELEGRAM_TOKEN, request=HTTPXRequest(proxy=TELEGRAM_PROXY))
     return Bot(token=TELEGRAM_TOKEN)
 
-def _esc(s):
-    return re.sub(r'[_*[\]()~>#\+\-=|{}.!]', lambda x: '\\' + x.group(), s)
+
+class _Converter(MarkdownConverter):
+    # "_" for italic, so it can't run into the "**" of bold.
+    def convert_em(self, el, text, parent_tags):
+        words = text.strip()
+        if not words or '_noformat' in parent_tags:      # empty, or inside code
+            return text
+        return text.replace(words, f'_{words}_', 1)
+
+    convert_i = convert_em
 
 
-# A markdown inline link [text](http...url) left in the display body.
-_LINK = re.compile(r'\[([^\]]*)\]\((https?://[^)\s]+)\)')
-
-
-def _esc_links(s):
-    """Escape body text for MarkdownV2 while keeping [text](url) clickable.
-
-    _esc would backslash-escape a URL's . - = _ etc., which defeats Telegram's
-    link rendering. So escape only the text between links; inside a real
-    inline link keep the URL raw (only \\ and ) need escaping there) and escape
-    the visible text."""
-    out = []
-    pos = 0
-    for m in _LINK.finditer(s):
-        out.append(_esc(s[pos:m.start()]))
-        text = _esc(m.group(1))
-        url = m.group(2).replace('\\', '\\\\').replace(')', '\\)')
-        out.append(f'[{text}]({url})')
-        pos = m.end()
-    out.append(_esc(s[pos:]))
-    return ''.join(out)
-
-
-def _strip_imgs(html):
-    """Drop <img> before markdownify so logo/banner anchors (image-only links)
-    collapse to empty-text links and fall away, leaving real text links."""
-    from bs4 import BeautifulSoup
+def _html_to_md(html):
+    """Convert a mail's HTML part to markdown that _to_entities can read without
+    guessing: all literal text is backslash-escaped, so a bare markup character
+    really is markup (bank mails are full of masked numbers like **1234)."""
     soup = BeautifulSoup(html, 'html.parser')
-    for t in soup.find_all('img'):
-        t.decompose()
-    return str(soup)
+    # html.parser can nest whatever follows a <br/> or <img/> inside that tag,
+    # where it would be lost. Lift it back out.
+    for tag in soup(['br', 'hr', 'img']):
+        for child in reversed(tag.contents[:]):
+            tag.insert_after(child)
+    # Drop logos, banners and tracking pixels (a link around one is then empty
+    # and goes too), and <title>, which only repeats the subject.
+    for tag in soup(['img', 'title']):
+        tag.decompose()
+    # Mail tables are page layout. markdownify squashes a table cell into one
+    # line; as a <div> it keeps its paragraphs and lists.
+    for tag in soup(['table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th']):
+        tag.name = 'div'
+    for a in soup('a'):
+        url = (a.get('href') or '').strip()
+        if a.find_parent('a') or not re.match(r'https?://', url, re.I):
+            a.unwrap()                       # nested, mailto:, tel:, #anchor -> text
+        else:                                # drop title=, keep [text](url) parseable
+            a.attrs = {'href': re.sub(r'[\s()\\]', lambda m: urllib.parse.quote(m[0]), url)}
+    return _Converter(bullets='•', heading_style='atx', autolinks=False, escape_misc=True,
+                      wrap=True, wrap_width=None).convert_soup(soup)
+
+
+_STYLES = {'**': 'bold', '_': 'italic', '~~': 'strikethrough'}
+_MARKUP = re.compile(
+    # **bold** typed as text by the sender (Kaggle titles), not a masked number
+    r'(?<![\w*])\\\*\\\*(?!\s|\\\*)(?=(?:(?!\\\*)[^\n])*?[^\W\d_])(?P<typed>[^\n]*?\S) ?\\\*\\\*(?![\w\\*])'
+    r'|\\(?P<literal>[^\w\s]|_)'
+    r'|```\n(?P<pre>.*?)(?:\n```|\Z)'
+    r'|(?P<ticks>`+)(?P<code>.+?)(?P=ticks)'
+    r'|\[(?P<label>(?:\\.|[^\]\\])+)\]\((?P<url>[^\s)]+)\)'
+    r'|(?:^|(?<=^• ))#{1,6} (?P<heading>[^\n]+)'
+    r'|(?P<style>\*\*|_|~~)', re.S | re.M)
+
+
+def _to_entities(markup):
+    """Turn _html_to_md output into (plain text, Telegram entities).
+
+    Entities need no escaping, unlike MarkdownV2, so raw markdown can't show up
+    in the message. Telegram still rejects a malformed link address; the plain
+    text then goes out without formatting."""
+    text, entities, opened, pos = '', [], {}, 0
+
+    def add(kind, start, **extra):
+        if text[start:].strip():
+            entities.append(MessageEntity(kind, start, len(text) - start, **extra))
+
+    for m in _MARKUP.finditer(markup):
+        text += markup[pos:m.start()]
+        pos, start = m.end(), len(text)
+        if m['style']:
+            if m['style'] in opened:
+                add(_STYLES[m['style']], opened.pop(m['style']))
+            else:
+                opened[m['style']] = start
+        elif m['literal']:
+            text += m['literal']
+        elif m['pre'] is not None:
+            text += m['pre']
+            add('pre', start)
+        elif m['code']:
+            text += m['code'].strip()
+            add('code', start)
+        else:
+            inner, nested = _to_entities(' '.join((m['label'] or m['heading'] or m['typed']).split()))
+            text += inner
+            entities += MessageEntity.shift_entities(start, nested)
+            if m['url']:
+                add('text_link', start, url=m['url'])
+            else:
+                add('bold', start)
+    text += markup[pos:]
+    for style, start in opened.items():      # its closing mark was trimmed off
+        add(_STYLES[style], start)
+    return text, entities
 
 
 # Markers that start a promo/legal e-mail footer; _clean_body cuts from the
@@ -171,7 +230,7 @@ def _trim_quote(text):
     -----", and drops Outlook's "You don't often get email from ..." warning."""
     text = re.sub(r'(?im)^.*you don.?t often get email from .*$\n?', '', text)
     cut = len(text)
-    for pat in (r'(?im)^\s*-{2,}\s*original message\s*-{2,}\s*$',
+    for pat in (r'(?im)^\s*\\?-{2,}\s*original message\s*\\?-{2,}\s*$',
                 r'(?im)^\s*on\b.{0,240}\bwrote:\s*$'):
         m = re.search(pat, text)
         if m and 40 < m.start() < cut:
@@ -184,7 +243,7 @@ def _trim_quote(text):
     return text[:cut].rstrip()
 
 
-def _clean_body(body, keep_links=False):
+def _clean_body(body, keep_markup=False):
     """Flatten the noise markdownify leaves from HTML-table layout mails.
 
     Marketing/alert mails are built as nested HTML tables, so markdownify
@@ -192,10 +251,19 @@ def _clean_body(body, keep_links=False):
     tracking URLs. Split the cells back into plain lines, drop the table
     scaffolding, images (tracking pixels/logos) and link URLs (keep the link
     text), undo markdownify's backslash escaping and collapse blank lines.
+
+    keep_markup is for _html_to_md output, which has no tables or images: links,
+    styles and escapes stay for _to_entities, and code blocks keep their indent.
     """
     lines = []
+    fenced = False
     for raw in body.split('\n'):
-        cells = raw.split('|') if '|' in raw else [raw]
+        if keep_markup and raw.strip() == '```':
+            fenced = not fenced
+        elif fenced:
+            lines.append(raw)
+            continue
+        cells = [raw] if keep_markup else raw.split('|')
         for cell in cells:
             c = cell.strip()
             if not c or re.fullmatch(r':?-{2,}:?', c):   # empty cell / table rule
@@ -204,13 +272,10 @@ def _clean_body(body, keep_links=False):
                 continue
             lines.append(c)
     text = '\n'.join(lines)
-    text = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', text)                  # images
-    if keep_links:
-        text = re.sub(r'\[\s*\]\(\s*[^)]*\)', '', text)              # drop empty-text (logo) links
-        text = re.sub(r'\[([^\]]+)\]\(\s*(?!https?://)[^)]*\)', r'\1', text)  # non-http (mailto/tel/#) -> text
-    else:
+    if not keep_markup:
+        text = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', text)                  # images
         text = re.sub(r'\[([^\]]+)\]\(\s*https?://[^)]+\)', r'\1', text)  # [text](url) -> text
-    text = re.sub(r'\\([^\w\s]|_)', r'\1', text)                      # undo md escaping (incl. \_)
+        text = re.sub(r'\\([^\w\s]|_)', r'\1', text)                      # undo md escaping (incl. \_)
     text = _trim_quote(text)                                          # drop quoted reply chain
     # Cut the trailing promo/legal footer (app & social links, disclaimer,
     # unsubscribe) from the earliest footer marker, keeping the sign-off.
@@ -229,32 +294,29 @@ def _clean_body(body, keep_links=False):
     return text
 
 
-async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID, to_address=None, buttons=None, gmail_url=None):
+async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CHAT_ID, to_address=None, buttons=None, gmail_url=None, entities=()):
     bot = make_bot()
     header = f'📧 {from_address}'
     # Show the recipient when the mail was sent to an alias rather than
     # straight to the bot's own mailbox.
     if to_address and 'smartmanoj42857@gmail.com' not in to_address.lower():
         header += f'\n➡️ {to_address}'
-    head = _esc(f'{header}\n{subject}')
-    body_esc = _esc_links(body)
-    truncated = False
-    # Show the whole mail as plain text up to Telegram's 4096-char limit. Only
-    # when it overflows that limit do we collapse the body into an expandable
-    # blockquote (native show more / show less), trim it to fit, and let the
-    # Read more button cover the overflow.
-    escaped_text = f'{head}\n\n{body_esc}'
-    if len(escaped_text) > 4096:
-        while True:
-            quoted = '\n'.join('>' + ln for ln in body_esc.split('\n'))
-            escaped_text = f'{head}\n**{quoted}||'
-            if len(escaped_text) <= 4096 or not body_esc:
-                break
-            truncated = True
-            body_esc = body_esc[:len(body_esc) - (len(escaped_text) - 4096) - 1].rstrip('\\')
-            # Don't leave a half-cut inline link; it breaks MarkdownV2 parsing.
-            body_esc = re.sub(r'\[[^\]]*\]\([^)]*$', '', body_esc)
-            body_esc = re.sub(r'\[[^\]]*$', '', body_esc)
+    head = f'{header}\n{subject}\n\n'
+    entities = list(entities)
+    # Show the whole mail up to Telegram's limit of 4096 visible characters
+    # (link URLs don't count). Only a longer body is trimmed to fit and collapsed
+    # into an expandable blockquote (native show more / show less); the Read more
+    # button covers the overflow.
+    truncated = len(head) + len(body) > 4096
+    if truncated:
+        head = head[:-1]
+        body = body[:4096 - len(head)].rstrip()
+        entities = [MessageEntity(e.type, e.offset, min(e.length, len(body) - e.offset), url=e.url)
+                    for e in entities if e.offset < len(body)]
+        entities.append(MessageEntity('expandable_blockquote', 0, len(body)))
+    text = head + body
+    # Telegram counts entity offsets in UTF-16 units (an emoji is two).
+    entities = MessageEntity.shift_entities(head, MessageEntity.adjust_message_entities_to_utf_16(body, entities))
     # Action buttons (one per row): caller-supplied ones (Open discussion,
     # Unsubscribe, ...) plus a jump to the original mail in Gmail. The bot is
     # send-only, so only URL buttons work; Gmail is where replies and every
@@ -265,14 +327,13 @@ async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CH
     reply_markup = (InlineKeyboardMarkup([[InlineKeyboardButton(label, url=url)] for label, url in actions])
                     if actions else None)
     try:
-        et = escaped_text.lower()
+        et = text.lower()
         if re.search(r'(?s)\botp\b.{0,20}\b\d{4,8}\b|\b\d{4,8}\b.{0,20}\botp\b', et) and not 'jana' in et:
-            await bot.send_message(chat_id=TELEGRAM_OTP_GROUP_CHAT_ID, text=escaped_text, parse_mode='MarkdownV2', reply_markup=reply_markup)
-        await bot.send_message(chat_id=chat_id, text=escaped_text, parse_mode='MarkdownV2', reply_markup=reply_markup)
+            await bot.send_message(chat_id=TELEGRAM_OTP_GROUP_CHAT_ID, text=text, entities=entities, reply_markup=reply_markup)
+        await bot.send_message(chat_id=chat_id, text=text, entities=entities, reply_markup=reply_markup)
     except Exception as e:
         print(e)
-        plain = f'{header}\n{subject}\n\n{body}'[:4096]
-        await bot.send_message(chat_id=chat_id, text=plain, reply_markup=reply_markup)
+        await bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
 
 # asyncio.run(send_telegram_message('test', 'test', 'test'))
 # send_message('test', 'test', 'test');exit()
@@ -402,7 +463,6 @@ def get_mail():
             # Flatten HTML-table layout noise and collapse blank lines.
             body = _clean_body(body)
             print(body)
-            import urllib.parse
             # "Read more" opens the full email in Gmail if the body overflows
             # Telegram's limit (rfc822msgid search, pinned to the bot's mailbox
             # via authuser so it resolves regardless of account index).
@@ -441,12 +501,14 @@ def get_mail():
                 if message["id"] in notified:
                     print('skip: already notified', message["id"])
                 else:
-                    # Display body: prefer the HTML part so real links stay
-                    # clickable (logos/banners are images -> stripped). The logic
-                    # above (custom/delete/ignore) still runs on the plain `body`.
+                    # Display body: prefer the HTML part, which has the real links
+                    # and formatting. The logic above (custom/delete/ignore)
+                    # still runs on the plain `body`.
                     _, _html_disp = _find_text(msg['payload'])
-                    disp = _clean_body(md(_strip_imgs(_html_disp)), keep_links=True) if _html_disp else body
-                    asyncio.run(send_telegram_message(from_address, subject, disp, to_address=to_address, buttons=buttons, gmail_url=gmail_url))
+                    disp, entities = body, ()
+                    if _html_disp:
+                        disp, entities = _to_entities(_clean_body(_html_to_md(_html_disp), keep_markup=True))
+                    asyncio.run(send_telegram_message(from_address, subject, disp, to_address=to_address, buttons=buttons, gmail_url=gmail_url, entities=entities))
                     _mark_notified(message["id"], int(msg.get('internalDate', '0')))
             # print(a)
             service.users().messages().modify(
