@@ -164,6 +164,26 @@ _FOOTER_MARKERS = (
 )
 
 
+def _trim_quote(text):
+    """Cut a quoted reply chain so a thread notification shows only the latest
+    message, not its whole history. Handles the Outlook From:/Sent:/To: header
+    block, Gmail's "On <date> <name> wrote:" intro and "----- Original Message
+    -----", and drops Outlook's "You don't often get email from ..." warning."""
+    text = re.sub(r'(?im)^.*you don.?t often get email from .*$\n?', '', text)
+    cut = len(text)
+    for pat in (r'(?im)^\s*-{2,}\s*original message\s*-{2,}\s*$',
+                r'(?im)^\s*on\b.{0,240}\bwrote:\s*$'):
+        m = re.search(pat, text)
+        if m and 40 < m.start() < cut:
+            cut = m.start()
+    for m in re.finditer(r'(?im)^>?\s*\*{0,2}from:\*{0,2}.*$', text):
+        tail = text[m.start():m.start() + 400].lower()
+        if ('sent:' in tail or 'subject:' in tail) and 40 < m.start() < cut:
+            cut = m.start()
+            break
+    return text[:cut].rstrip()
+
+
 def _clean_body(body, keep_links=False):
     """Flatten the noise markdownify leaves from HTML-table layout mails.
 
@@ -191,6 +211,7 @@ def _clean_body(body, keep_links=False):
     else:
         text = re.sub(r'\[([^\]]+)\]\(\s*https?://[^)]+\)', r'\1', text)  # [text](url) -> text
     text = re.sub(r'\\([^\w\s]|_)', r'\1', text)                      # undo md escaping (incl. \_)
+    text = _trim_quote(text)                                          # drop quoted reply chain
     # Cut the trailing promo/legal footer (app & social links, disclaimer,
     # unsubscribe) from the earliest footer marker, keeping the sign-off.
     low = text.lower()
