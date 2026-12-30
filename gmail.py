@@ -235,10 +235,12 @@ async def send_telegram_message(from_address, subject, body, chat_id=TELEGRAM_CH
             body_esc = re.sub(r'\[[^\]]*\]\([^)]*$', '', body_esc)
             body_esc = re.sub(r'\[[^\]]*$', '', body_esc)
     # Action buttons (one per row): caller-supplied ones (Open discussion,
-    # Unsubscribe, ...) plus a Gmail "Read more" when the body was trimmed.
+    # Unsubscribe, ...) plus a jump to the original mail in Gmail. The bot is
+    # send-only, so only URL buttons work; Gmail is where replies and every
+    # other action live. Labelled "Read more" when the body was trimmed to fit.
     actions = list(buttons or [])
-    if truncated and gmail_url:
-        actions.append(('📧 Read more', gmail_url))
+    if gmail_url:
+        actions.append(('📧 Read more' if truncated else '📧 Open in Gmail', gmail_url))
     reply_markup = (InlineKeyboardMarkup([[InlineKeyboardButton(label, url=url)] for label, url in actions])
                     if actions else None)
     try:
