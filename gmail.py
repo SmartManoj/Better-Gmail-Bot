@@ -380,16 +380,6 @@ def get_mail():
             body = _clean_body(body)
             print(body)
             import urllib.parse
-            if 'notifications@github.com' in from_address:
-                # text = 'view it on GitHub'
-                regex = r'''
-Reply to this email directly or view it on GitHub:
-(https://.*)
-You are receiving this because you were mentioned.
-'''
-                link = re.search(regex, body)
-                if link:
-                    body =  body[:500] + '\n Link:' + link.group(1)
             # "Read more" opens the full email in Gmail if the body overflows
             # Telegram's limit (rfc822msgid search, pinned to the bot's mailbox
             # via authuser so it resolves regardless of account index).
@@ -429,14 +419,10 @@ You are receiving this because you were mentioned.
                     print('skip: already notified', message["id"])
                 else:
                     # Display body: prefer the HTML part so real links stay
-                    # clickable (logos/banners are images -> stripped). GitHub
-                    # keeps the plain-text handling above. The logic above
-                    # (custom/delete/ignore) still runs on the plain `body`.
-                    if 'notifications@github.com' in from_address:
-                        disp = body
-                    else:
-                        _, _html_disp = _find_text(msg['payload'])
-                        disp = _clean_body(md(_strip_imgs(_html_disp)), keep_links=True) if _html_disp else body
+                    # clickable (logos/banners are images -> stripped). The logic
+                    # above (custom/delete/ignore) still runs on the plain `body`.
+                    _, _html_disp = _find_text(msg['payload'])
+                    disp = _clean_body(md(_strip_imgs(_html_disp)), keep_links=True) if _html_disp else body
                     asyncio.run(send_telegram_message(from_address, subject, disp, to_address=to_address, buttons=buttons, gmail_url=gmail_url))
                     _mark_notified(message["id"], int(msg.get('internalDate', '0')))
             # print(a)
